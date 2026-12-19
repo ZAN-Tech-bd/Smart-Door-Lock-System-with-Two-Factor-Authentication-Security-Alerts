@@ -1,0 +1,12 @@
+{
+	"autodeskProduct":	"Fusion",
+	"type":	"script",
+	"author":	"ZAN Tech",
+	"description":	{
+		"":	"Parametric 2-piece Smart Door Lock Enclosure"
+	},
+	"version":	"1.0.0",
+	"supportedOS":	"mac",
+	"editEnabled":	true,
+	"iconFilename":	"ScriptIcon.svg"
+}

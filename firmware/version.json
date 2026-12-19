@@ -1,5 +1,0 @@
-{
-  "version": "1.1.0",
-  "bin_url": "https://github.com/ZAN-Tech-bd/Smart-Door-Lock-System-with-Two-Factor-Authentication-Security-Alerts/releases/download/v1.1.0/SmartDoorLock.bin",
-  "notes": "2FA (RFID + PIN), BLE Wi-Fi Provisioning & GitHub Releases Cloud OTA"
-}

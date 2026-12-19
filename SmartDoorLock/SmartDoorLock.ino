@@ -1,26 +1,26 @@
 /*
- * Smart Door Lock System with Two-Factor Authentication, Security Alerts,
- * Bluetooth (BLE) Wi-Fi Provisioning & GitHub Releases Cloud OTA Updates
+ * Smart Door Lock System with Two-Factor Authentication & Security Alerts
+ * Standalone ESP32 Wi-Fi Hotspot (Access Point) Edition — 100% Offline Local Dashboard
  *
- * Board FQBN (important for 2MB x 2 OTA slots):
- *   esp32:esp32:esp32:PartitionScheme=no_fs
+ * Board: NodeMCU-ESP32 / DOIT ESP32 DEVKIT V1 (30-Pin)
+ *
+ * Hotspot Credentials:
+ *   SSID: SmartDoorLock
+ *   PASS: 88888888
+ *   URL:  http://192.168.4.1  (auto-opens via Captive Portal on phones, or http://smartlock.local)
  *
  * Features:
+ *  - Standalone ESP32 Wi-Fi Hotspot (no router, no Bluetooth, no internet required)
  *  - Two-Factor Authentication (Factor 1: RFID-RC522 + Factor 2: 4x4 Keypad PIN)
- *  - Safe 12V Solenoid Lock control via BC547 + 1k ohm + 12V Relay (max 4s pulse)
- *  - 16x2 I2C LCD real-time status, masked PIN entry & OTA progress bar
+ *  - Safe 12V Solenoid Lock control via BC547 + 1k ohm + 12V Relay (max 4s auto-relock)
+ *  - 16x2 I2C LCD real-time status & masked PIN entry
  *  - Buzzer audio feedback & 3-strike intruder alarm (30s lockout)
- *  - First-Time / On-Demand Bluetooth (BLE NimBLE) Wi-Fi Provisioning ("SmartDoorLock-Setup")
- *  - Cloud OTA Updates from GitHub Releases (version.json + HTTPS .bin with redirect support)
- *  - Local Wireless Web OTA (.bin upload) + Live Web Dashboard (http://<IP> & http://smartlock.local)
- *  - One-click New RFID Card Enrollment on Web Dashboard
+ *  - One-click New RFID Card Enrollment + Live Security Alerts & Event Log
+ *  - Persistent settings in ESP32 NVS (PIN, Auth Mode, Authorized RFID Cards)
  */
 
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
-#include <HTTPUpdate.h>
-#include <Update.h>
+#include <DNSServer.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -28,33 +28,18 @@
 #include <SPI.h>
 #include <MFRC522.h>
 #include <LiquidCrystal_I2C.h>
-#include <NimBLEDevice.h>
 
-// ===================== Firmware & OTA Defaults =================
-#define FW_VERSION "1.1.0"
-
-// Default GitHub Releases manifest URL (editable from Web Dashboard)
-const char* DEFAULT_OTA_MANIFEST_URL =
-  "https://raw.githubusercontent.com/ZAN-Tech-bd/Smart-Door-Lock-System-with-Two-Factor-Authentication-Security-Alerts/main/firmware/version.json";
-
-// Pre-seeded Wi-Fi for dev convenience (set to "" for fresh factory BLE-only first boot,
-// or click "Forget Wi-Fi (BLE Setup)" in the Dashboard / hold BOOT button 3s to test first boot!)
-const char* DEFAULT_WIFI_SSID = "zantech";
-const char* DEFAULT_WIFI_PASS = "88888888";
-const char* MDNS_HOST         = "smartlock";
-
-// ===================== BLE Provisioning UUIDs ==================
-const char* BLE_DEVICE_NAME   = "SmartDoorLock-Setup";
-const char* BLE_SERVICE_UUID  = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
-const char* BLE_CHAR_CFG_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"; // Write: "SSID|PASS" or JSON
-const char* BLE_CHAR_STS_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9"; // Read/Notify status
-const char* BLE_CHAR_SCN_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26aa"; // Read nearby SSIDs
+// ===================== Hotspot Configuration ===================
+const char* AP_SSID   = "SmartDoorLock";
+const char* AP_PASS   = "88888888";
+const char* MDNS_HOST = "smartlock";
+const byte  DNS_PORT  = 53;
 
 // ===================== Pin Configuration =======================
+// Relay / Solenoid (via 1k ohm -> BC547 -> 12V Active-LOW Relay IN)
 const int RELAY_PIN  = 26;
 const int LED_PIN    = 2;
 const int BUZZER_PIN = 15;
-const int BOOT_BTN   = 0;  // Onboard BOOT button: hold 3s to enter BLE Wi-Fi Setup
 
 // RFID-RC522 (Hardware VSPI)
 const int RFID_SS_PIN  = 5;
@@ -79,55 +64,27 @@ const char KEYMAP[4][4] = {
 };
 
 // ===================== Timing Constants ========================
-const unsigned long UNLOCK_DURATION_MS  = 4000;
-const unsigned long PIN_TIMEOUT_MS      = 20000;
-const unsigned long LOCKOUT_DURATION_MS = 30000;
-const unsigned long ALARM_DURATION_MS   = 10000;
+const unsigned long UNLOCK_DURATION_MS  = 4000;   // Safe 4s max solenoid pulse
+const unsigned long PIN_TIMEOUT_MS      = 20000;  // 20s to enter PIN after RFID
+const unsigned long LOCKOUT_DURATION_MS = 30000;  // 30s lockout after 3 failures
+const unsigned long ALARM_DURATION_MS   = 10000;  // 10s audible siren on lockout
 const unsigned long KEY_DEBOUNCE_MS     = 50;
 const int MAX_FAILED_ATTEMPTS           = 3;
 const int MAX_CARDS                     = 10;
 const int MAX_LOGS                      = 25;
 
-// ===================== Hardware Objects ========================
+// ===================== Hardware & Network Objects ==============
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 LiquidCrystal_I2C* lcd = nullptr;
 uint8_t lcdAddr = 0x27;
 bool hasLcd = false;
 bool hasRfid = false;
 
+DNSServer dnsServer;
 WebServer server(80);
 Preferences prefs;
 
-// ===================== BLE State ===============================
-bool bleActive = false;
-NimBLECharacteristic* pStatusChar = nullptr;
-NimBLECharacteristic* pScanChar   = nullptr;
-volatile bool bleCredsReceived = false;
-String blePendingSsid = "";
-String blePendingPass = "";
-bool requestStartBle  = false;
-bool requestForgetWifi = false;
-
-// ===================== Wi-Fi & OTA State =======================
-String savedSsid = "";
-String savedPass = "";
-bool wifiConnected = false;
-bool webServerStarted = false;
-unsigned long lastWifiCheckMs = 0;
-
-String otaManifestUrl   = DEFAULT_OTA_MANIFEST_URL;
-bool otaAutoUpdate      = false;
-String otaRemoteVersion = "";
-String otaRemoteBinUrl  = "";
-String otaRemoteNotes   = "";
-String otaStatusMsg     = "Not checked yet";
-bool otaUpdateAvailable = false;
-bool otaCheckRequested  = false;
-bool otaInstallRequested = false;
-bool bootOtaChecked     = false;
-unsigned long bootMs    = 0;
-
-// ===================== Lock & Security State ===================
+// ===================== System State ============================
 enum LockState {
   STATE_LOCKED,
   STATE_WAIT_PIN,
@@ -135,7 +92,8 @@ enum LockState {
   STATE_LOCKOUT
 };
 
-int authMode = 0; // 0 = 2FA (RFID+PIN), 1 = RFID Only, 2 = PIN Only
+// 0 = 2FA (RFID + PIN), 1 = RFID Only, 2 = PIN Only
+int authMode = 0;
 String correctPin = "1234";
 
 struct CardEntry {
@@ -148,7 +106,7 @@ int cardCount = 0;
 
 struct LogEntry {
   unsigned long uptimeSec;
-  String level;
+  String level; // INFO, GRANTED, WARNING, ALERT
   String message;
 };
 
@@ -172,20 +130,16 @@ unsigned long alarmUntilMs = 0;
 unsigned long lastAlarmToggleMs = 0;
 bool alarmToneHigh = false;
 
+// Temporary LCD overlay message
 bool lcdTempActive = false;
 unsigned long lcdTempUntilMs = 0;
 String lcdLastLine1 = "";
 String lcdLastLine2 = "";
 unsigned long lastLcdRefreshMs = 0;
 
+// Keypad debounce state
 bool keyState[4][4] = {{false}};
 unsigned long lastKeyChangeMs[4][4] = {{0}};
-unsigned long bootBtnDownMs = 0;
-
-// Forward declarations
-void startBleProvisioning();
-void stopBleProvisioning();
-void setupWebRoutes();
 
 // ===================== Helpers =================================
 String jsonEscape(const String& s) {
@@ -200,30 +154,6 @@ String jsonEscape(const String& s) {
     else out += c;
   }
   return out;
-}
-
-String extractJsonField(const String& json, const String& key) {
-  String pattern = "\"" + key + "\"";
-  int kpos = json.indexOf(pattern);
-  if (kpos == -1) return "";
-  int colon = json.indexOf(':', kpos + pattern.length());
-  if (colon == -1) return "";
-  int q1 = json.indexOf('"', colon + 1);
-  if (q1 == -1) return "";
-  int q2 = json.indexOf('"', q1 + 1);
-  if (q2 == -1) return "";
-  return json.substring(q1 + 1, q2);
-}
-
-int compareSemVer(const String& a, const String& b) {
-  int aMaj = 0, aMin = 0, aPat = 0;
-  int bMaj = 0, bMin = 0, bPat = 0;
-  sscanf(a.c_str(), "%d.%d.%d", &aMaj, &aMin, &aPat);
-  sscanf(b.c_str(), "%d.%d.%d", &bMaj, &bMin, &bPat);
-  if (aMaj != bMaj) return (aMaj > bMaj) ? 1 : -1;
-  if (aMin != bMin) return (aMin > bMin) ? 1 : -1;
-  if (aPat != bPat) return (aPat > bPat) ? 1 : -1;
-  return 0;
 }
 
 void addLog(const String& level, const String& msg) {
@@ -303,11 +233,6 @@ void updateLcdForState() {
     lcdTempActive = false;
   }
 
-  if (bleActive) {
-    writeLcd("BT WiFi Setup", "Pair:SmartLock");
-    return;
-  }
-
   if (enrollMode) {
     unsigned long rem = 0;
     if (enrollUntilMs > millis()) rem = (enrollUntilMs - millis() + 999) / 1000;
@@ -352,34 +277,12 @@ void saveCardsToPrefs() {
   }
 }
 
-void saveWifiToPrefs(const String& ssid, const String& pass) {
-  savedSsid = ssid;
-  savedPass = pass;
-  prefs.putString("wifiSsid", savedSsid);
-  prefs.putString("wifiPass", savedPass);
-  prefs.putBool("wifiInit", true);
-}
-
 void loadSettingsFromPrefs() {
   prefs.begin("smartlock", false);
-  correctPin     = prefs.getString("pin", "1234");
-  authMode       = prefs.getInt("authMode", 0);
-  otaManifestUrl = prefs.getString("otaUrl", DEFAULT_OTA_MANIFEST_URL);
-  otaAutoUpdate  = prefs.getBool("otaAuto", false);
+  correctPin = prefs.getString("pin", "1234");
+  authMode   = prefs.getInt("authMode", 0);
+  cardCount  = prefs.getInt("cardCount", -1);
 
-  bool wifiInit = prefs.getBool("wifiInit", false);
-  if (!wifiInit) {
-    savedSsid = DEFAULT_WIFI_SSID;
-    savedPass = DEFAULT_WIFI_PASS;
-    if (savedSsid.length() > 0) {
-      saveWifiToPrefs(savedSsid, savedPass);
-    }
-  } else {
-    savedSsid = prefs.getString("wifiSsid", "");
-    savedPass = prefs.getString("wifiPass", "");
-  }
-
-  cardCount = prefs.getInt("cardCount", -1);
   if (cardCount <= 0) {
     cardCount = 2;
     authorizedCards[0] = {"80:F8:AD:54", "Owner Card 1"};
@@ -430,283 +333,6 @@ bool removeAuthorizedCard(const String& uid) {
   cardCount--;
   saveCardsToPrefs();
   return true;
-}
-
-// ===================== BLE Wi-Fi Provisioning ==================
-void notifyBleStatus(const String& status) {
-  if (!bleActive || pStatusChar == nullptr) return;
-  pStatusChar->setValue(status.c_str());
-  pStatusChar->notify();
-  Serial.println("[BLE STATUS] " + status);
-}
-
-class WifiConfigCallback : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
-    (void)connInfo;
-    std::string raw = pChar->getValue();
-    if (raw.empty()) return;
-    String payload = String(raw.c_str());
-    payload.trim();
-
-    String ssid = "";
-    String pass = "";
-
-    if (payload.startsWith("{")) {
-      ssid = extractJsonField(payload, "ssid");
-      pass = extractJsonField(payload, "pass");
-    } else {
-      // Supports "SSID|PASS" or "WIFI:SSID,PASS" or "SSID,PASS"
-      if (payload.startsWith("WIFI:")) payload = payload.substring(5);
-      int sep = payload.indexOf('|');
-      if (sep == -1) sep = payload.indexOf(',');
-      if (sep != -1) {
-        ssid = payload.substring(0, sep);
-        pass = payload.substring(sep + 1);
-      } else {
-        ssid = payload;
-        pass = "";
-      }
-    }
-
-    ssid.trim();
-    if (ssid.length() > 0) {
-      blePendingSsid = ssid;
-      blePendingPass = pass;
-      bleCredsReceived = true;
-    }
-  }
-};
-
-static WifiConfigCallback bleWifiCb;
-
-String buildNearbyWifiList() {
-  WiFi.mode(WIFI_STA);
-  int n = WiFi.scanNetworks(false, false, false, 200);
-  String out = "";
-  int added = 0;
-  for (int i = 0; i < n && added < 10; i++) {
-    String s = WiFi.SSID(i);
-    if (s.length() == 0) continue;
-    if (out.indexOf(s + "\n") != -1) continue;
-    out += s + "\n";
-    added++;
-  }
-  WiFi.scanDelete();
-  return out.length() ? out : "No networks found\n";
-}
-
-void startBleProvisioning() {
-  if (bleActive) return;
-
-  // Scan nearby Wi-Fi networks BEFORE turning on BLE radio
-  String nearby = buildNearbyWifiList();
-
-  Serial.println("[BLE] Starting Bluetooth Wi-Fi Setup: " + String(BLE_DEVICE_NAME));
-  NimBLEDevice::init(BLE_DEVICE_NAME);
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-
-  NimBLEServer* pServer = NimBLEDevice::createServer();
-  NimBLEService* pService = pServer->createService(BLE_SERVICE_UUID);
-
-  NimBLECharacteristic* pCfgChar = pService->createCharacteristic(
-    BLE_CHAR_CFG_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
-  );
-  pCfgChar->setCallbacks(&bleWifiCb);
-
-  pStatusChar = pService->createCharacteristic(
-    BLE_CHAR_STS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
-  );
-  pStatusChar->setValue("READY");
-
-  pScanChar = pService->createCharacteristic(
-    BLE_CHAR_SCN_UUID, NIMBLE_PROPERTY::READ
-  );
-  pScanChar->setValue(nearby.c_str());
-
-  pService->start();
-
-  NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
-  pAdv->setName(BLE_DEVICE_NAME);
-  pAdv->addServiceUUID(BLE_SERVICE_UUID);
-  pAdv->start();
-
-  bleActive = true;
-  bleCredsReceived = false;
-  addLog("INFO", "BLE Wi-Fi Setup active (" + String(BLE_DEVICE_NAME) + ")");
-  beepShort(1800, 100);
-  lcdTempActive = false;
-  updateLcdForState();
-}
-
-void stopBleProvisioning() {
-  if (!bleActive) return;
-  bleActive = false;
-  pStatusChar = nullptr;
-  pScanChar = nullptr;
-  NimBLEDevice::deinit(true);
-  Serial.println("[BLE] Provisioning stopped (RAM freed)");
-  lcdTempActive = false;
-  updateLcdForState();
-}
-
-bool connectToWifi(const String& ssid, const String& pass, unsigned long timeoutMs = 12000) {
-  if (ssid.length() == 0) return false;
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true, true);
-  delay(150);
-  WiFi.begin(ssid.c_str(), pass.c_str());
-
-  Serial.printf("Connecting to Wi-Fi '%s'...", ssid.c_str());
-  writeLcd("Connecting WiFi", ssid);
-
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
-    delay(250);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    wifiConnected = true;
-    Serial.print("[OK] Wi-Fi Connected! Dashboard URL: http://");
-    Serial.println(WiFi.localIP());
-    if (MDNS.begin(MDNS_HOST)) {
-      Serial.printf("[OK] mDNS Active: http://%s.local\n", MDNS_HOST);
-    }
-    if (!webServerStarted) {
-      setupWebRoutes();
-      webServerStarted = true;
-    }
-    return true;
-  }
-  wifiConnected = false;
-  return false;
-}
-
-void processBleCredentials() {
-  if (!bleCredsReceived) return;
-  bleCredsReceived = false;
-
-  String ssid = blePendingSsid;
-  String pass = blePendingPass;
-  Serial.printf("[BLE] Received Wi-Fi SSID='%s'\n", ssid.c_str());
-  notifyBleStatus("CONNECTING:" + ssid);
-
-  if (connectToWifi(ssid, pass, 15000)) {
-    saveWifiToPrefs(ssid, pass);
-    String ip = WiFi.localIP().toString();
-    notifyBleStatus("CONNECTED:" + ip);
-    addLog("INFO", "Wi-Fi configured via BLE: " + ssid + " (" + ip + ")");
-    beepSuccess();
-    showTempLcd("WiFi Connected!", ip, 3500);
-    delay(1500); // Give phone time to receive CONNECTED notification
-    stopBleProvisioning();
-  } else {
-    notifyBleStatus("FAILED:Could not connect to " + ssid);
-    addLog("WARNING", "BLE Wi-Fi connect failed for: " + ssid);
-    beepError();
-    showTempLcd("WiFi Failed!", "Retry via BT", 2500);
-  }
-}
-
-// ===================== GitHub Releases Cloud OTA ===============
-bool checkCloudOtaUpdate(bool allowAutoInstall = false) {
-  if (!wifiConnected || otaManifestUrl.length() < 10) {
-    otaStatusMsg = "Wi-Fi not connected or invalid URL";
-    return false;
-  }
-
-  otaStatusMsg = "Checking GitHub Releases...";
-  Serial.println("[OTA] Checking manifest: " + otaManifestUrl);
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  http.setTimeout(10000);
-
-  if (!http.begin(client, otaManifestUrl)) {
-    otaStatusMsg = "Failed to open manifest URL";
-    return false;
-  }
-
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    otaStatusMsg = "Manifest HTTP " + String(code) + " (publish firmware/version.json to GitHub)";
-    Serial.println("[OTA] " + otaStatusMsg);
-    http.end();
-    return false;
-  }
-
-  String body = http.getString();
-  http.end();
-
-  String ver   = extractJsonField(body, "version");
-  String bin   = extractJsonField(body, "bin_url");
-  String notes = extractJsonField(body, "notes");
-
-  if (ver.length() == 0 || bin.length() == 0) {
-    otaStatusMsg = "Invalid version.json format";
-    return false;
-  }
-
-  otaRemoteVersion = ver;
-  otaRemoteBinUrl  = bin;
-  otaRemoteNotes   = notes;
-
-  if (compareSemVer(ver, FW_VERSION) > 0) {
-    otaUpdateAvailable = true;
-    otaStatusMsg = "Update available: v" + ver + (notes.length() ? (" - " + notes) : "");
-    addLog("INFO", "Cloud OTA update available: v" + ver);
-    if (allowAutoInstall && otaAutoUpdate) {
-      otaInstallRequested = true;
-    }
-  } else {
-    otaUpdateAvailable = false;
-    otaStatusMsg = "Up to date (v" + String(FW_VERSION) + " / Latest: v" + ver + ")";
-  }
-  Serial.println("[OTA] " + otaStatusMsg);
-  return true;
-}
-
-void performCloudOtaInstall() {
-  if (!wifiConnected || otaRemoteBinUrl.length() < 10) {
-    otaStatusMsg = "No valid firmware URL to install";
-    return;
-  }
-
-  // Safety first: ensure door stays LOCKED & silent during flash update
-  digitalWrite(RELAY_PIN, LOW);
-  buzzerStop();
-  stopBleProvisioning();
-
-  addLog("INFO", "Downloading Cloud OTA v" + otaRemoteVersion + "...");
-  writeLcd("Cloud OTA v" + otaRemoteVersion, "Downloading...");
-
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  httpUpdate.rebootOnUpdate(true);
-  httpUpdate.onProgress([](int cur, int total) {
-    static int lastPct = -1;
-    if (total > 0) {
-      int pct = (cur * 100) / total;
-      if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-        lastPct = pct;
-        writeLcd("Cloud Updating..", "Progress: " + String(pct) + "%");
-        Serial.printf("[OTA] %d%% (%d/%d)\n", pct, cur, total);
-      }
-    }
-  });
-
-  t_httpUpdate_return ret = httpUpdate.update(client, otaRemoteBinUrl);
-  if (ret == HTTP_UPDATE_FAILED) {
-    otaStatusMsg = "OTA Failed (" + String(httpUpdate.getLastError()) + "): " + httpUpdate.getLastErrorString();
-    addLog("WARNING", otaStatusMsg);
-    beepError();
-    showTempLcd("OTA Failed!", "Check Logs", 3000);
-  }
 }
 
 // ===================== Lock & Security Actions =================
@@ -781,7 +407,7 @@ void clearSecurityAlert() {
 
 // ===================== Input Handlers ==========================
 void handleRfidScan() {
-  if (!hasRfid || bleActive) return;
+  if (!hasRfid) return;
   if (currentState == STATE_UNLOCKED || currentState == STATE_LOCKOUT) return;
   if (authMode == 2 && !enrollMode) return;
 
@@ -809,7 +435,7 @@ void handleRfidScan() {
     } else {
       pendingNewUid = uid;
       beepShort(2200, 100);
-      addLog("INFO", "New RFID card captured for enrollment: " + uid);
+      addLog("INFO", "New RFID card captured: " + uid);
       showTempLcd("New Card Ready!", uid, 3500);
     }
     return;
@@ -836,26 +462,16 @@ void handleRfidScan() {
 }
 
 void handleKeyPress(char key) {
-  if (bleActive) {
-    if (key == 'D') {
-      beepShort(1500, 60);
-      stopBleProvisioning();
-    }
-    return;
-  }
-
   if (currentState == STATE_LOCKOUT || currentState == STATE_UNLOCKED) {
     if (currentState == STATE_LOCKOUT) beepShort(600, 80);
     return;
   }
 
-  // Idle shortcuts when not in PIN-only mode
+  // Idle shortcut: press 'A' to show Hotspot name & IP on LCD
   if (currentState == STATE_LOCKED && authMode != 2) {
     if (key == 'A') {
       beepShort(1800, 45);
-      showTempLcd(wifiConnected ? "WiFi IP:" : "WiFi Offline", wifiConnected ? WiFi.localIP().toString() : "Press B for BT", 4000);
-    } else if (key == 'B') {
-      startBleProvisioning();
+      showTempLcd("AP:" + String(AP_SSID), WiFi.softAPIP().toString(), 4000);
     } else {
       beepShort(1200, 40);
       showTempLcd("2FA Active!", "Tap RFID First", 1500);
@@ -929,73 +545,65 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Smart Door Lock | 2FA + BLE + Cloud OTA</title>
+<title>Smart Door Lock | Local Hotspot Dashboard</title>
 <style>
   :root {
     --bg:#0b1120; --card:#111a2e; --border:#1e2d4d; --text:#e2e8f0; --muted:#94a3b8;
-    --green:#10b981; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; --purple:#8b5cf6;
+    --green:#10b981; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6;
   }
   * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
   body { background:var(--bg); color:var(--text); min-height:100vh; padding:18px; }
-  .wrap { max-width:980px; margin:0 auto; }
+  .wrap { max-width:960px; margin:0 auto; }
   header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
-  h1 { font-size:1.3rem; font-weight:700; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-  .pill { font-size:.76rem; padding:4px 10px; border-radius:999px; background:#1e293b; color:var(--muted); border:1px solid var(--border); }
+  h1 { font-size:1.35rem; font-weight:700; display:flex; align-items:center; gap:10px; }
+  .pill { font-size:.78rem; padding:4px 10px; border-radius:999px; background:#1e293b; color:var(--muted); border:1px solid var(--border); }
   .alert-banner { display:none; background:rgba(239,68,68,.16); border:1px solid var(--red); color:#fecaca; padding:14px 16px; border-radius:12px; margin-bottom:14px; justify-content:space-between; align-items:center; gap:12px; animation:pulse 1.5s infinite; }
   .alert-banner.show { display:flex; }
   .new-card-box { display:none; background:rgba(16,185,129,.12); border:1px solid var(--green); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
   .new-card-box.show { display:block; }
   .enroll-banner { display:none; background:rgba(59,130,246,.14); border:1px solid var(--blue); border-radius:12px; padding:12px 16px; margin-bottom:14px; justify-content:space-between; align-items:center; gap:10px; }
   .enroll-banner.show { display:flex; }
-  .ota-banner { display:none; background:rgba(139,92,246,.16); border:1px solid var(--purple); border-radius:12px; padding:12px 16px; margin-bottom:14px; justify-content:space-between; align-items:center; gap:10px; }
-  .ota-banner.show { display:flex; }
   @keyframes pulse { 0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.35)} 50%{box-shadow:0 0 0 8px rgba(239,68,68,0)} }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px; margin-bottom:14px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:14px; margin-bottom:14px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; }
-  .card h2 { font-size:.86rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:10px; }
-  .status-big { font-size:1.55rem; font-weight:800; margin:6px 0; }
+  .card h2 { font-size:.88rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:10px; }
+  .status-big { font-size:1.6rem; font-weight:800; margin:6px 0; }
   .st-locked { color:var(--blue); }
   .st-unlocked { color:var(--green); }
   .st-pin { color:var(--amber); }
   .st-lockout { color:var(--red); }
-  .meta { font-size:.83rem; color:var(--muted); line-height:1.6; }
+  .meta { font-size:.84rem; color:var(--muted); line-height:1.6; }
   .btn-row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
-  button { cursor:pointer; border:none; border-radius:9px; padding:8px 13px; font-weight:600; font-size:.84rem; color:#fff; transition:.15s; }
+  button { cursor:pointer; border:none; border-radius:9px; padding:9px 14px; font-weight:600; font-size:.85rem; color:#fff; transition:.15s; }
   button:hover { opacity:.9; transform:translateY(-1px); }
   .b-green { background:var(--green); }
   .b-red { background:var(--red); }
   .b-blue { background:var(--blue); }
-  .b-purple { background:var(--purple); }
   .b-amber { background:var(--amber); color:#111; }
   .b-gray { background:#334155; }
-  input, select { background:#0f172a; border:1px solid var(--border); color:var(--text); border-radius:8px; padding:8px 10px; font-size:.84rem; width:100%; }
+  input, select { background:#0f172a; border:1px solid var(--border); color:var(--text); border-radius:8px; padding:8px 10px; font-size:.85rem; width:100%; }
   .form-row { display:flex; gap:8px; margin-top:8px; align-items:center; }
-  .card-item { display:flex; justify-content:space-between; align-items:center; padding:8px 10px; background:#0f172a; border:1px solid var(--border); border-radius:8px; margin-top:6px; font-size:.84rem; }
+  .card-item { display:flex; justify-content:space-between; align-items:center; padding:8px 10px; background:#0f172a; border:1px solid var(--border); border-radius:8px; margin-top:6px; font-size:.85rem; }
   .uid { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#93c5fd; font-weight:600; }
-  .logs { max-height:240px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
-  .log { display:flex; align-items:center; gap:8px; font-size:.82rem; padding:7px 10px; background:#0f172a; border-radius:8px; border-left:3px solid var(--blue); }
+  .logs { max-height:260px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
+  .log { display:flex; align-items:center; gap:8px; font-size:.83rem; padding:7px 10px; background:#0f172a; border-radius:8px; border-left:3px solid var(--blue); }
   .log.GRANTED { border-left-color:var(--green); }
   .log.WARNING { border-left-color:var(--amber); }
   .log.ALERT { border-left-color:var(--red); background:rgba(239,68,68,.12); }
-  .badge { font-size:.7rem; font-weight:700; padding:2px 6px; border-radius:5px; background:#1e293b; min-width:60px; text-align:center; }
-  .toast { position:fixed; bottom:18px; right:18px; background:#1e293b; border:1px solid var(--blue); padding:10px 14px; border-radius:10px; font-size:.85rem; display:none; z-index:99; }
+  .badge { font-size:.7rem; font-weight:700; padding:2px 6px; border-radius:5px; background:#1e293b; min-width:62px; text-align:center; }
+  .toast { position:fixed; bottom:18px; right:18px; background:#1e293b; border:1px solid var(--blue); padding:10px 14px; border-radius:10px; font-size:.86rem; display:none; z-index:99; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>Smart Door Lock <span class="pill" id="fwPill">v--</span></h1>
+    <h1>Smart Door Lock <span class="pill">2FA Hotspot</span></h1>
     <div id="netInfo" class="pill">Connecting...</div>
   </header>
 
   <div id="alertBanner" class="alert-banner">
     <div><strong>SECURITY ALERT:</strong> <span id="alertText"></span></div>
     <button class="b-amber" onclick="api('/api/clear-alert')">Clear &amp; Silence</button>
-  </div>
-
-  <div id="otaBanner" class="ota-banner">
-    <div><strong>Cloud Update Available:</strong> <span id="otaBannerText"></span></div>
-    <button class="b-purple" onclick="installCloudOta()">Install Update Now</button>
   </div>
 
   <div id="enrollBanner" class="enroll-banner">
@@ -1069,57 +677,17 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <div id="logList" class="logs"></div>
     </div>
   </div>
-
-  <div class="grid">
-    <div class="card">
-      <h2>Cloud OTA Update (GitHub Releases)</h2>
-      <div class="meta">
-        Installed: <strong id="fwVer">--</strong><br>
-        Status: <span id="otaStatus">--</span>
-      </div>
-      <div class="form-row" style="margin-top:8px;">
-        <input id="otaUrl" placeholder="GitHub version.json URL">
-        <button class="b-gray" onclick="saveOtaConfig()">Save</button>
-      </div>
-      <label class="meta" style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;">
-        <input id="otaAuto" type="checkbox" style="width:auto;" onchange="saveOtaConfig()"> Auto-install new GitHub releases on boot
-      </label>
-      <div class="btn-row">
-        <button class="b-purple" onclick="api('/api/ota/check')">Check GitHub Update</button>
-        <button class="b-green" id="btnOtaInstall" style="display:none;" onclick="installCloudOta()">Install v<span id="otaRemoteVer"></span></button>
-      </div>
-      <div class="meta" style="margin-top:12px;">Or upload local compiled <code>.bin</code>:</div>
-      <div class="form-row">
-        <input id="binFile" type="file" accept=".bin">
-        <button class="b-blue" onclick="uploadLocalBin()">Upload</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Bluetooth (BLE) Wi-Fi Provisioning</h2>
-      <div class="meta">
-        Connected SSID: <strong id="wifiSsid">--</strong><br>
-        BLE Name: <span class="uid">SmartDoorLock-Setup</span><br>
-        Tip: Press <strong>B</strong> on keypad or hold <strong>BOOT</strong> 3s to start Bluetooth Wi-Fi Setup anytime.
-      </div>
-      <div class="btn-row" style="margin-top:12px;">
-        <button class="b-blue" onclick="startBle()">Start BLE Wi-Fi Setup</button>
-        <button class="b-red" onclick="forgetWifi()">Forget Wi-Fi (First-Boot BLE)</button>
-      </div>
-    </div>
-  </div>
 </div>
 <div id="toast" class="toast"></div>
 
 <script>
 let lastScannedCache = '';
 let pendingUidCache = '';
-let otaUrlInit = false;
 
 function toast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.style.display = 'block';
-  setTimeout(() => t.style.display = 'none', 2800);
+  setTimeout(() => t.style.display = 'none', 2400);
 }
 async function api(url, body) {
   try {
@@ -1127,7 +695,7 @@ async function api(url, body) {
     const r = await fetch(url, opts);
     const j = await r.json();
     toast(j.msg || 'Done');
-    setTimeout(refresh, 400);
+    setTimeout(refresh, 300);
   } catch (e) { toast('Request failed'); }
 }
 function addPendingCard() {
@@ -1156,43 +724,12 @@ function savePin() {
   document.getElementById('newPin').value = '';
 }
 function saveMode() { api('/api/mode', 'mode=' + encodeURIComponent(document.getElementById('authMode').value)); }
-function saveOtaConfig() {
-  const url = document.getElementById('otaUrl').value.trim();
-  const auto = document.getElementById('otaAuto').checked ? '1' : '0';
-  api('/api/ota/config', 'url=' + encodeURIComponent(url) + '&auto=' + auto);
-}
-function installCloudOta() {
-  if (!confirm('Download and flash new firmware from GitHub? ESP32 will reboot.')) return;
-  api('/api/ota/install');
-}
-async function uploadLocalBin() {
-  const f = document.getElementById('binFile').files[0];
-  if (!f) return toast('Select a .bin file first');
-  toast('Uploading firmware... Do not unplug ESP32');
-  const fd = new FormData();
-  fd.append('firmware', f);
-  try {
-    const r = await fetch('/api/ota/upload', { method:'POST', body:fd });
-    const t = await r.text();
-    toast(t || 'Update complete! Rebooting...');
-  } catch (e) { toast('Rebooting after update...'); }
-}
-function startBle() {
-  if (!confirm('Start Bluetooth Wi-Fi Setup? Pair with "SmartDoorLock-Setup" on your phone.')) return;
-  api('/api/ble/start');
-}
-function forgetWifi() {
-  if (!confirm('Forget saved Wi-Fi and enter Bluetooth Setup Mode?')) return;
-  api('/api/wifi/forget');
-}
+
 async function refresh() {
   try {
     const r = await fetch('/api/status');
     const d = await r.json();
-    document.getElementById('fwPill').textContent = 'v' + d.fwVersion;
-    document.getElementById('fwVer').textContent = 'v' + d.fwVersion;
-    document.getElementById('wifiSsid').textContent = d.ssid || 'None';
-    document.getElementById('netInfo').textContent = d.ip + ' | RSSI ' + d.rssi + ' dBm | Up ' + d.uptime + 's';
+    document.getElementById('netInfo').textContent = 'Hotspot: ' + d.ssid + ' (' + d.ip + ') | Devices: ' + d.clients + ' | Up ' + d.uptime + 's';
     const st = document.getElementById('lockState');
     st.textContent = d.state + (d.remaining > 0 ? ' (' + d.remaining + 's)' : '');
     st.className = 'status-big ' + (d.state==='UNLOCKED'?'st-unlocked':d.state==='WAIT_PIN'?'st-pin':d.state==='LOCKOUT'?'st-lockout':'st-locked');
@@ -1212,24 +749,6 @@ async function refresh() {
     const nb = document.getElementById('newCardBox');
     if (pendingUidCache) { nb.classList.add('show'); document.getElementById('newCardUid').textContent = pendingUidCache; }
     else { nb.classList.remove('show'); }
-
-    document.getElementById('otaStatus').textContent = d.otaStatus || '--';
-    if (!otaUrlInit && document.activeElement.id !== 'otaUrl') {
-      document.getElementById('otaUrl').value = d.otaUrl || '';
-      document.getElementById('otaAuto').checked = !!d.otaAuto;
-      otaUrlInit = true;
-    }
-    const ob = document.getElementById('otaBanner');
-    const bi = document.getElementById('btnOtaInstall');
-    if (d.otaAvailable) {
-      ob.classList.add('show');
-      document.getElementById('otaBannerText').textContent = 'v' + d.otaRemoteVer + ' (' + (d.otaNotes || 'New release') + ')';
-      bi.style.display = 'inline-block';
-      document.getElementById('otaRemoteVer').textContent = d.otaRemoteVer;
-    } else {
-      ob.classList.remove('show');
-      bi.style.display = 'none';
-    }
 
     if (document.activeElement.id !== 'authMode') document.getElementById('authMode').value = String(d.authMode);
 
@@ -1270,11 +789,8 @@ void setupWebRoutes() {
     if ((currentState == STATE_UNLOCKED || currentState == STATE_WAIT_PIN || currentState == STATE_LOCKOUT) && stateTimerMs > millis()) {
       rem = (stateTimerMs - millis() + 999) / 1000;
     }
-    String ip = wifiConnected ? WiFi.localIP().toString() : "0.0.0.0";
-    long rssi = wifiConnected ? WiFi.RSSI() : 0;
 
     String json = "{";
-    json += "\"fwVersion\":\"" + String(FW_VERSION) + "\",";
     json += "\"state\":\"" + stateName(currentState) + "\",";
     json += "\"remaining\":" + String(rem) + ",";
     json += "\"authMode\":" + String(authMode) + ",";
@@ -1284,19 +800,12 @@ void setupWebRoutes() {
     json += "\"lastUid\":\"" + jsonEscape(lastScannedUid) + "\",";
     json += "\"pendingNewUid\":\"" + jsonEscape(pendingNewUid) + "\",";
     json += "\"enrollMode\":" + String(enrollMode ? "true" : "false") + ",";
-    json += "\"bleActive\":" + String(bleActive ? "true" : "false") + ",";
-    json += "\"ssid\":\"" + jsonEscape(savedSsid) + "\",";
-    json += "\"ip\":\"" + ip + "\",";
-    json += "\"rssi\":" + String(rssi) + ",";
+    json += "\"ssid\":\"" + String(AP_SSID) + "\",";
+    json += "\"ip\":\"" + WiFi.softAPIP().toString() + "\",";
+    json += "\"clients\":" + String(WiFi.softAPgetStationNum()) + ",";
     json += "\"uptime\":" + String(millis() / 1000) + ",";
     json += "\"hasRfid\":" + String(hasRfid ? "true" : "false") + ",";
     json += "\"hasLcd\":" + String(hasLcd ? "true" : "false") + ",";
-    json += "\"otaUrl\":\"" + jsonEscape(otaManifestUrl) + "\",";
-    json += "\"otaAuto\":" + String(otaAutoUpdate ? "true" : "false") + ",";
-    json += "\"otaAvailable\":" + String(otaUpdateAvailable ? "true" : "false") + ",";
-    json += "\"otaRemoteVer\":\"" + jsonEscape(otaRemoteVersion) + "\",";
-    json += "\"otaNotes\":\"" + jsonEscape(otaRemoteNotes) + "\",";
-    json += "\"otaStatus\":\"" + jsonEscape(otaStatusMsg) + "\",";
 
     json += "\"cards\":[";
     for (int i = 0; i < cardCount; i++) {
@@ -1355,7 +864,7 @@ void setupWebRoutes() {
     if (pin.length() >= 4 && pin.length() <= 8) {
       correctPin = pin;
       prefs.putString("pin", correctPin);
-      addLog("INFO", "Keypad PIN updated via Web Dashboard");
+      addLog("INFO", "Keypad PIN updated via Dashboard");
       server.send(200, "application/json", "{\"ok\":true,\"msg\":\"PIN updated\"}");
     } else {
       server.send(400, "application/json", "{\"ok\":false,\"msg\":\"PIN must be 4-8 digits\"}");
@@ -1415,71 +924,10 @@ void setupWebRoutes() {
     }
   });
 
-  // Cloud OTA routes
-  server.on("/api/ota/config", HTTP_POST, []() {
-    String url = server.arg("url");
-    url.trim();
-    if (url.startsWith("http")) {
-      otaManifestUrl = url;
-      prefs.putString("otaUrl", otaManifestUrl);
-    }
-    otaAutoUpdate = (server.arg("auto") == "1");
-    prefs.putBool("otaAuto", otaAutoUpdate);
-    addLog("INFO", "OTA config saved (auto=" + String(otaAutoUpdate ? "ON" : "OFF") + ")");
-    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"OTA settings saved\"}");
-  });
-
-  server.on("/api/ota/check", HTTP_POST, []() {
-    otaCheckRequested = true;
-    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Checking GitHub Releases...\"}");
-  });
-
-  server.on("/api/ota/install", HTTP_POST, []() {
-    if (!otaUpdateAvailable || otaRemoteBinUrl.length() < 10) {
-      server.send(400, "application/json", "{\"ok\":false,\"msg\":\"No update available to install\"}");
-      return;
-    }
-    otaInstallRequested = true;
-    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Starting Cloud OTA update...\"}");
-  });
-
-  // Local Web OTA (.bin upload)
-  server.on("/api/ota/upload", HTTP_POST,
-    []() {
-      bool ok = !Update.hasError();
-      server.send(200, "text/plain", ok ? "Firmware updated! Rebooting..." : "Update failed!");
-      if (ok) { delay(400); ESP.restart(); }
-    },
-    []() {
-      HTTPUpload& upload = server.upload();
-      if (upload.status == UPLOAD_FILE_START) {
-        digitalWrite(RELAY_PIN, LOW);
-        buzzerStop();
-        writeLcd("Local OTA Flash", "Uploading...");
-        Serial.printf("[WebOTA] Start: %s\n", upload.filename.c_str());
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) Update.printError(Serial);
-      } else if (upload.status == UPLOAD_FILE_END) {
-        if (Update.end(true)) {
-          writeLcd("OTA Success!", "Rebooting...");
-          Serial.printf("[WebOTA] Success: %u bytes\n", upload.totalSize);
-        } else {
-          Update.printError(Serial);
-        }
-      }
-    }
-  );
-
-  // BLE Wi-Fi Setup controls
-  server.on("/api/ble/start", HTTP_POST, []() {
-    requestStartBle = true;
-    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Starting Bluetooth Setup: SmartDoorLock-Setup\"}");
-  });
-
-  server.on("/api/wifi/forget", HTTP_POST, []() {
-    requestForgetWifi = true;
-    server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Wi-Fi forgotten! Entering Bluetooth Setup...\"}");
+  // Captive portal catch-all: automatically opens dashboard on phones/laptops
+  server.onNotFound([]() {
+    server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
+    server.send(302, "text/plain", "");
   });
 
   server.begin();
@@ -1496,14 +944,11 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
 
-  pinMode(BOOT_BTN, INPUT_PULLUP);
-
   Serial.begin(115200);
-  delay(500);
-  bootMs = millis();
+  delay(400);
 
   Serial.println("\n====================================================");
-  Serial.printf("  Smart Door Lock v%s | 2FA + BLE + Cloud OTA\n", FW_VERSION);
+  Serial.println("  Smart Door Lock - Standalone Hotspot 2FA Edition");
   Serial.println("====================================================");
 
   for (int r = 0; r < 4; r++) pinMode(ROW_PINS[r], INPUT);
@@ -1523,7 +968,7 @@ void setup() {
     lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
     lcd->init();
     lcd->backlight();
-    writeLcd("Smart Door Lock", "Booting v" + String(FW_VERSION));
+    writeLcd("Smart Door Lock", "Starting AP...");
     Serial.printf("[OK] I2C LCD detected at 0x%02X\n", lcdAddr);
   }
 
@@ -1535,66 +980,31 @@ void setup() {
   hasRfid = (ver != 0x00 && ver != 0xFF);
   Serial.printf("[%s] RFID-RC522 Version: 0x%02X\n", hasRfid ? "OK" : "ERR", ver);
 
-  // Load saved NVS settings (Wi-Fi, PIN, Cards, OTA URL)
+  // Load saved PIN & RFID cards
   loadSettingsFromPrefs();
-  Serial.printf("[OK] Loaded %d RFID cards | Saved Wi-Fi: '%s'\n", cardCount, savedSsid.c_str());
+  Serial.printf("[OK] Loaded %d authorized RFID cards | AuthMode=%d\n", cardCount, authMode);
 
-  // Connect to saved Wi-Fi OR immediately start BLE Provisioning!
-  if (savedSsid.length() > 0 && connectToWifi(savedSsid, savedPass, 12000)) {
-    showTempLcd("WiFi Connected!", WiFi.localIP().toString(), 3500);
-    addLog("INFO", "Booted v" + String(FW_VERSION) + " | WiFi: " + WiFi.localIP().toString());
-    beepShort(2000, 80);
-  } else {
-    Serial.println("[INFO] No Wi-Fi connected -> Starting Bluetooth (BLE) Setup Mode...");
-    startBleProvisioning();
-  }
+  // Start Standalone Wi-Fi Hotspot (Access Point) + Captive Portal DNS
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  delay(200);
+  IPAddress apIP = WiFi.softAPIP();
+
+  dnsServer.start(DNS_PORT, "*", apIP);
+  MDNS.begin(MDNS_HOST);
+  setupWebRoutes();
+
+  Serial.printf("[OK] Hotspot Ready! SSID: %s | PASS: %s\n", AP_SSID, AP_PASS);
+  Serial.printf("[OK] Dashboard URL: http://%s  (or http://%s.local)\n", apIP.toString().c_str(), MDNS_HOST);
+  addLog("INFO", "Hotspot ready: " + String(AP_SSID) + " (" + apIP.toString() + ")");
+
+  beepShort(2000, 80);
+  showTempLcd("AP:" + String(AP_SSID), apIP.toString(), 3500);
 }
 
 void loop() {
-  if (webServerStarted && wifiConnected) {
-    server.handleClient();
-  }
-
-  // Handle deferred BLE & Wi-Fi actions safely in main loop
-  if (requestForgetWifi) {
-    requestForgetWifi = false;
-    saveWifiToPrefs("", "");
-    WiFi.disconnect(true, true);
-    wifiConnected = false;
-    startBleProvisioning();
-  }
-  if (requestStartBle) {
-    requestStartBle = false;
-    startBleProvisioning();
-  }
-  processBleCredentials();
-
-  // Hold onboard BOOT button for 3 seconds to enter BLE Wi-Fi Setup
-  if (digitalRead(BOOT_BTN) == LOW) {
-    if (bootBtnDownMs == 0) bootBtnDownMs = millis();
-    else if (millis() - bootBtnDownMs >= 3000 && !bleActive) {
-      bootBtnDownMs = 0;
-      startBleProvisioning();
-    }
-  } else {
-    bootBtnDownMs = 0;
-  }
-
-  // Cloud OTA tasks (run outside web request handler)
-  if (otaCheckRequested) {
-    otaCheckRequested = false;
-    checkCloudOtaUpdate(false);
-  }
-  if (otaInstallRequested) {
-    otaInstallRequested = false;
-    performCloudOtaInstall();
-  }
-  // Auto-check GitHub Releases once 15s after boot if Wi-Fi is connected
-  if (!bootOtaChecked && wifiConnected && !bleActive && (millis() - bootMs > 15000)) {
-    bootOtaChecked = true;
-    checkCloudOtaUpdate(true);
-  }
-
+  dnsServer.processNextRequest();
+  server.handleClient();
   scanKeypad();
   handleRfidScan();
 
@@ -1624,7 +1034,7 @@ void loop() {
     updateLcdForState();
   }
 
-  // Non-blocking siren
+  // Non-blocking security alarm siren
   if (alarmUntilMs > 0) {
     if ((long)(now - alarmUntilMs) >= 0) {
       alarmUntilMs = 0;
@@ -1641,21 +1051,5 @@ void loop() {
   if (now - lastLcdRefreshMs >= 300) {
     lastLcdRefreshMs = now;
     updateLcdForState();
-  }
-
-  // Reconnect Wi-Fi in background when not in BLE Setup mode
-  if (!bleActive && savedSsid.length() > 0 && (now - lastWifiCheckMs >= 6000)) {
-    lastWifiCheckMs = now;
-    bool nowConn = (WiFi.status() == WL_CONNECTED);
-    if (nowConn && !wifiConnected) {
-      wifiConnected = true;
-      MDNS.begin(MDNS_HOST);
-      if (!webServerStarted) { setupWebRoutes(); webServerStarted = true; }
-      addLog("INFO", "WiFi reconnected: " + WiFi.localIP().toString());
-    } else if (!nowConn && wifiConnected) {
-      wifiConnected = false;
-      addLog("WARNING", "WiFi disconnected - reconnecting...");
-      WiFi.reconnect();
-    }
   }
 }
