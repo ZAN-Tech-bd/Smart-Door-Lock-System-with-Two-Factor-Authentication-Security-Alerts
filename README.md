@@ -6,13 +6,17 @@ An ESP32-based **Smart Door Lock System** featuring **Two-Factor Authentication 
 
 ## Final Product Showcase
 
-| Mounted on Door | Side View (Solenoid Latch Bolt) |
+| Powered-On Live Unit (`Smart Door Lock`) | Mounted on Door |
 | :---: | :---: |
-| <img src="docs/images/final/smart-door-lock-mounted-on-door.jpg" alt="Smart Door Lock Mounted on Door" width="420"/> | <img src="docs/images/final/smart-door-lock-side-latch-view.jpg" alt="Smart Door Lock Side View" width="420"/> |
+| <img src="docs/images/final/smart-door-lock-powered-on.jpg" alt="Smart Door Lock Powered On" width="420"/> | <img src="docs/images/final/smart-door-lock-mounted-on-door.jpg" alt="Smart Door Lock Mounted on Door" width="420"/> |
 
-| Front View (3D-Printed Enclosure) | Live Mobile Hotspot Dashboard (`192.168.4.1`) |
+| Side View (Solenoid Latch Bolt) | Front View (3D-Printed Enclosure) |
 | :---: | :---: |
-| <img src="docs/images/final/smart-door-lock-front-view.jpg" alt="Smart Door Lock Front View" width="420"/> | <img src="docs/images/final/mobile-hotspot-dashboard-ui.jpg" alt="Mobile Captive Portal Dashboard" width="260"/> |
+| <img src="docs/images/final/smart-door-lock-side-latch-view.jpg" alt="Smart Door Lock Side View" width="420"/> | <img src="docs/images/final/smart-door-lock-front-view.jpg" alt="Smart Door Lock Front View" width="420"/> |
+
+| Workbench Setup & Testing | Live Mobile Hotspot Dashboard (`192.168.4.1`) |
+| :---: | :---: |
+| <img src="docs/images/final/smart-door-lock-workbench-setup.jpg" alt="Smart Door Lock Workbench Setup" width="380"/> | <img src="docs/images/final/mobile-hotspot-dashboard-ui.jpg" alt="Mobile Captive Portal Dashboard" width="260"/> |
 
 ---
 

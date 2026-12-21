@@ -96,9 +96,13 @@ arduino-cli upload -p /dev/cu.usbserial-0001 --fqbn esp32:esp32:esp32doit-devkit
 4. Mount the 16×2 LCD (4× M3 screws), slide RFID-RC522 into the `1.5 mm` thin internal tap pocket, and stick the 4×4 membrane keypad into the front recess feeding its ribbon cable through the bottom slot.
 5. Close `Front_Faceplate` onto `Main_Housing` with 4× M3 corner screws and mount onto the door!
 
-| Mounted on Door | Side Latch Alignment | Clean Front Finish |
+| Side Latch Alignment | Clean Front Finish | Mounted on Door |
 | :---: | :---: | :---: |
-| <img src="images/final/smart-door-lock-mounted-on-door.jpg" width="260"/> | <img src="images/final/smart-door-lock-side-latch-view.jpg" width="260"/> | <img src="images/final/smart-door-lock-front-view.jpg" width="260"/> |
+| <img src="images/final/smart-door-lock-side-latch-view.jpg" width="260"/> | <img src="images/final/smart-door-lock-front-view.jpg" width="260"/> | <img src="images/final/smart-door-lock-mounted-on-door.jpg" width="260"/> |
+
+| Powered-On Standing Test | Workbench Setup & LCD Verification |
+| :---: | :---: |
+| <img src="images/final/smart-door-lock-powered-on.jpg" width="380"/> | <img src="images/final/smart-door-lock-workbench-setup.jpg" width="320"/> |
 
 ---
 

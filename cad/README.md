@@ -24,3 +24,13 @@ This folder contains a fully parametric Autodesk Fusion 360 Python script that g
 - **Walls / Perimeters:** `3`
 - **Infill:** `20%` Gyroid or Grid
 - **Orientation:** Print `Main_Housing` back-down and `Front_Faceplate` face-down (minimal/no supports needed).
+
+## 3D-Printed & Assembled Enclosure Gallery
+
+| Side View (Solenoid Latch Protrusion) | Front View (Flush LCD, Keypad & Grill) |
+| :---: | :---: |
+| <img src="../docs/images/final/smart-door-lock-side-latch-view.jpg" width="400"/> | <img src="../docs/images/final/smart-door-lock-front-view.jpg" width="400"/> |
+
+| Powered-On Final Setup | Workbench Testing View |
+| :---: | :---: |
+| <img src="../docs/images/final/smart-door-lock-powered-on.jpg" width="400"/> | <img src="../docs/images/final/smart-door-lock-workbench-setup.jpg" width="340"/> |
