@@ -1,5 +1,9 @@
 # Smart Door Lock System with Two-Factor Authentication & Security Alerts
 
+<p align="center">
+  <img src="docs/images/final/smart-door-lock-production-showcase.jpg" alt="ZAN Tech Smart Door Lock System Production Showcase" width="100%"/>
+</p>
+
 An ESP32-based **Smart Door Lock System** featuring **Two-Factor Authentication (RFID + 4×4 Keypad PIN)**, **Security Alerts & 3-Strike Intruder Lockout**, a **100% Offline Standalone Wi-Fi Hotspot Dashboard (Captive Portal)**, **One-Click RFID Card Enrollment**, and a custom **3D-Printed Enclosure** designed in Autodesk Fusion 360.
 
 ---
